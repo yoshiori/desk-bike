@@ -10,6 +10,8 @@ const WHEEL_DATA_BYTES: usize = 6;
 const CRANK_DATA_BYTES: usize = 4;
 
 pub const EVENT_TICKS_PER_SECOND: f64 = 1024.0;
+/// Battery Level (0x2A19) is a uint8 percentage; larger values are invalid.
+const MAX_BATTERY_PERCENT: u8 = 100;
 
 /// Raw sensor counters. Both wrap at 65536. `event_time` is in 1/1024 s and is
 /// the time of the last revolution, not of the notification.
@@ -30,6 +32,11 @@ pub fn parse_measurement(data: &[u8]) -> Option<CrankReading> {
         revolutions: u16::from_le_bytes([crank[0], crank[1]]),
         event_time: u16::from_le_bytes([crank[2], crank[3]]),
     })
+}
+
+/// Battery Level characteristic (0x2A19) value, in percent.
+pub fn parse_battery_level(data: &[u8]) -> Option<u8> {
+    data.first().copied().filter(|&percent| percent <= MAX_BATTERY_PERCENT)
 }
 
 #[cfg(test)]
@@ -67,6 +74,18 @@ mod tests {
         data.extend(1000u32.to_le_bytes());
         data.extend(500u16.to_le_bytes());
         assert_eq!(parse_measurement(&data), None);
+    }
+
+    #[test]
+    fn battery_level_is_a_percentage() {
+        assert_eq!(parse_battery_level(&[62]), Some(62));
+        assert_eq!(parse_battery_level(&[100]), Some(100));
+    }
+
+    #[test]
+    fn out_of_range_or_empty_battery_level_is_none() {
+        assert_eq!(parse_battery_level(&[101]), None);
+        assert_eq!(parse_battery_level(&[]), None);
     }
 
     #[test]

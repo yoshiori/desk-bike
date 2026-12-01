@@ -144,6 +144,29 @@ mod tests {
     }
 
     #[test]
+    fn battery_is_written_only_when_known() {
+        let mut with_battery = session(17, 10, 5, 60.0);
+        with_battery.battery = Some(62);
+        let json = serde_json::to_string(&with_battery).unwrap();
+        assert!(json.contains(r#""battery":62"#), "{json}");
+        let without = serde_json::to_string(&session(17, 10, 5, 60.0)).unwrap();
+        assert!(!without.contains("battery"), "{without}");
+    }
+
+    #[test]
+    fn battery_round_trips_and_old_lines_have_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.jsonl");
+        let mut with_battery = session(17, 10, 5, 60.0);
+        with_battery.battery = Some(62);
+        append_session(&path, &with_battery).unwrap();
+        append_session(&path, &session(17, 11, 3, 70.0)).unwrap();
+        let sessions = read_sessions(&path).unwrap();
+        assert_eq!(sessions[0].battery, Some(62));
+        assert_eq!(sessions[1].battery, None);
+    }
+
+    #[test]
     fn missing_file_reads_as_no_sessions() {
         let dir = tempfile::tempdir().unwrap();
         assert!(read_sessions(&dir.path().join("nope.jsonl")).unwrap().is_empty());
