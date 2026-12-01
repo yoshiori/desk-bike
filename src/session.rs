@@ -50,6 +50,10 @@ pub struct Session {
     pub moving_seconds: f64,
     /// Integral of cadence (rpm) squared over seconds.
     pub cadence_sq_seconds: f64,
+    /// The sensor's battery level (%) last read before the session was saved.
+    /// Lets a flaky sensor be told apart from a weak battery afterwards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery: Option<u8>,
     /// Counted from the sensor's counter; their time is not estimated yet.
     #[serde(skip)]
     unseen_revolutions: u32,
@@ -60,7 +64,7 @@ pub struct Session {
 
 impl Session {
     pub fn new(start: Time, end: Time, revolutions: u32, moving_seconds: f64, cadence_sq_seconds: f64) -> Self {
-        Session { start, end, revolutions, moving_seconds, cadence_sq_seconds, unseen_revolutions: 0, starts_unseen: false }
+        Session { start, end, revolutions, moving_seconds, cadence_sq_seconds, battery: None, unseen_revolutions: 0, starts_unseen: false }
     }
 
     pub fn average_cadence(&self) -> f64 {
@@ -87,6 +91,7 @@ pub struct SessionTracker {
     last_revolution_at: Option<Time>,
     /// (received at, revolutions, seconds) of recent measured revolutions
     recent: VecDeque<(Time, u32, f64)>,
+    battery: Option<u8>,
 }
 
 impl Default for SessionTracker {
@@ -105,6 +110,7 @@ impl SessionTracker {
             current: None,
             last_revolution_at: None,
             recent: VecDeque::new(),
+            battery: None,
         }
     }
 
@@ -124,6 +130,11 @@ impl SessionTracker {
     /// only to count revolutions made while disconnected.
     pub fn reset_baseline(&mut self) {
         self.connecting = true;
+    }
+
+    /// Records the sensor's battery level; saved sessions carry the latest.
+    pub fn set_battery(&mut self, percent: u8) {
+        self.battery = Some(percent);
     }
 
     pub fn feed(&mut self, now: Time, reading: CrankReading) {
@@ -214,7 +225,7 @@ impl SessionTracker {
             .single()
             .expect("a fixed offset has exactly one midnight");
         let mut before = self.current.replace(Session::new(midnight, midnight, 0, 0.0, 0.0))?;
-        estimate_unseen_time(&mut before);
+        self.finish(&mut before);
         before.end = before.end.min(midnight);
         // Kept even when shorter than min_moving_seconds: it is the start of
         // a real session, not a bump of the crank.
@@ -224,8 +235,13 @@ impl SessionTracker {
     /// Ends the open session now (on shutdown).
     pub fn close(&mut self) -> Option<Session> {
         let mut session = self.current.take()?;
-        estimate_unseen_time(&mut session);
+        self.finish(&mut session);
         (session.moving_seconds >= self.min_moving_seconds).then_some(session)
+    }
+
+    fn finish(&self, session: &mut Session) {
+        estimate_unseen_time(session);
+        session.battery = self.battery;
     }
 }
 
@@ -315,6 +331,33 @@ pub(crate) mod tests {
 
     fn approx(actual: f64, expected: f64, tolerance: f64) {
         assert!((actual - expected).abs() <= tolerance, "{actual} is not within {tolerance} of {expected}");
+    }
+
+    #[test]
+    fn session_carries_the_last_battery_level_read() {
+        let mut tracker = started(60, 60.0);
+        tracker.set_battery(70);
+        tracker.set_battery(62);
+        assert_eq!(finish(&mut tracker, at(t0(), 600.0)).battery, Some(62));
+    }
+
+    #[test]
+    fn session_without_a_battery_reading_has_none() {
+        let mut tracker = started(60, 60.0);
+        assert_eq!(finish(&mut tracker, at(t0(), 600.0)).battery, None);
+    }
+
+    #[test]
+    fn both_parts_of_a_split_session_carry_the_battery_level() {
+        let mut tracker = SessionTracker::default();
+        tracker.set_battery(62);
+        let start = at(before_midnight(), -60.0);
+        tracker.feed(start, reading(0, 0));
+        let (revs, event) = pedal(&mut tracker, start, 60, 60.0, 0, 0);
+        let before = tracker.split_day(midnight()).expect("the part before midnight");
+        pedal(&mut tracker, midnight(), 60, 60.0, revs, event);
+        let after = tracker.close().expect("the part after midnight");
+        assert_eq!((before.battery, after.battery), (Some(62), Some(62)));
     }
 
     #[test]

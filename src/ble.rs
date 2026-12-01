@@ -21,13 +21,14 @@ use tokio::time::{interval, sleep, timeout};
 use uuid::Uuid;
 
 use crate::config::Config;
-use crate::csc::{CrankReading, parse_measurement};
+use crate::csc::{CrankReading, parse_battery_level, parse_measurement};
 use crate::live::live_status;
 use crate::session::{Session, SessionTracker, Time};
 use crate::store::{append_session, load_last_reading, read_sessions, save_last_reading, write_atomically};
 
 const CSC_SERVICE_UUID: Uuid = uuid_from_u16(0x1816);
 const CSC_MEASUREMENT_UUID: Uuid = uuid_from_u16(0x2A5B);
+const BATTERY_LEVEL_UUID: Uuid = uuid_from_u16(0x2A19);
 
 const SCAN_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -248,6 +249,25 @@ async fn discover_services(sensor: &Peripheral) -> Result<()> {
     }
 }
 
+/// The sensor's battery level, read once per connection. Missing or failing is
+/// only logged: recording works without it.
+async fn read_battery(sensor: &Peripheral) -> Option<u8> {
+    let Some(level) = sensor.characteristics().into_iter().find(|c| c.uuid == BATTERY_LEVEL_UUID) else {
+        info!("the sensor has no battery level characteristic; sessions are saved without it");
+        return None;
+    };
+    match sensor.read(&level).await {
+        Ok(data) => parse_battery_level(&data).or_else(|| {
+            warn!("the sensor sent an invalid battery level {data:?}; ignoring it");
+            None
+        }),
+        Err(e) => {
+            warn!("could not read the sensor's battery level: {e}. The next connection tries again.");
+            None
+        }
+    }
+}
+
 /// Feeds notifications to the tracker until the link drops.
 async fn stream_readings(sensor: &Peripheral, shared: &Shared) -> Result<()> {
     timeout(CONNECT_TIMEOUT, sensor.connect()).await.context("timed out connecting")??;
@@ -261,6 +281,10 @@ async fn stream_readings(sensor: &Peripheral, shared: &Shared) -> Result<()> {
     sensor.subscribe(&measurement).await.context("cannot subscribe to cadence notifications")?;
     let name = sensor.properties().await.ok().flatten().and_then(|p| p.local_name).unwrap_or_default();
     info!("connected to {name} ({})", sensor.address());
+    if let Some(percent) = read_battery(sensor).await {
+        info!("sensor battery {percent}%");
+        lock(shared).tracker.set_battery(percent);
+    }
 
     let mut link_check = interval(LINK_CHECK);
     loop {

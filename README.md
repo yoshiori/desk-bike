@@ -21,8 +21,12 @@ Cadence service (0x1816) with crank data should work.
   object per line:
 
   ```json
-  {"start": "2026-11-17T19:55:25+09:00", "end": "2026-11-17T19:56:03+09:00", "revolutions": 38, "moving_seconds": 38.7, "cadence_sq_seconds": 134512.4}
+  {"start": "2026-11-17T19:55:25+09:00", "end": "2026-11-17T19:56:03+09:00", "revolutions": 38, "moving_seconds": 38.7, "cadence_sq_seconds": 134512.4, "battery": 62}
   ```
+
+  `battery` is the sensor's battery level (%), read once per connection
+  through the standard Battery Service (0x2A19). It is the latest reading
+  when the session is saved, and is left out when the sensor has none.
 
 - The sensor only advertises once the crank turns, and connecting takes
   20-30 s. Revolutions made meanwhile are recovered from the sensor's
