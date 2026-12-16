@@ -42,8 +42,11 @@ is worn, each session also records the heart rate while pedaling.
   is followed alongside the cadence sensor; heart rate counts only while the
   crank turns, and a value older than 5 s is not used.
 
-- The sensor only advertises once the crank turns, and connecting takes
-  20-30 s. Revolutions made meanwhile are recovered from the sensor's
+- The sensor only advertises once the crank turns, so the first seconds of
+  pedaling are never seen live. Once BlueZ trusts the sensor (see Usage), it
+  connected on the first attempt, about 25 s after a restart; before that it
+  took 1-3 minutes of repeated connect and service discovery timeouts
+  (2026-12-16). Revolutions made meanwhile are recovered from the sensor's
   cumulative counter (kept in `~/.local/state/desk-bike/sensor.json`; the C3
   restarts it at 0 after a long sleep), and their time is estimated from the
   session's cadence.
@@ -80,6 +83,17 @@ desk-bike days -n 7           # one row per day
 
 The sensor accepts one Bluetooth connection at a time: disconnect phones and
 bike computers from it while recording.
+
+Mark the sensor and the armband as trusted once, so BlueZ keeps them (and
+their services) instead of forgetting them as temporary devices between
+sessions; without it each connection rediscovered the services and often
+timed out (2026-12-16):
+
+```sh
+bluetoothctl devices                       # find the addresses
+bluetoothctl trust <cadence sensor address>
+bluetoothctl trust <armband address>
+```
 
 ### Run it as a systemd user service
 
