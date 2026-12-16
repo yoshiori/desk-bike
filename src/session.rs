@@ -175,6 +175,12 @@ impl SessionTracker {
         self.heart_rate = Some((now, bpm));
     }
 
+    /// The armband's latest value, unless it is stale.
+    pub fn heart_rate(&self, now: Time) -> Option<u16> {
+        let (received, bpm) = self.heart_rate?;
+        (seconds(now - received) <= HEART_RATE_STALE_SECONDS).then_some(bpm)
+    }
+
     /// Adds the time since the last tick to the open session's heart rate,
     /// while the crank turns and the armband's value is fresh.
     fn sample_heart_rate(&mut self, now: Time) {
@@ -182,10 +188,7 @@ impl SessionTracker {
         if !self.is_pedaling(now) {
             return;
         }
-        let Some((received, bpm)) = self.heart_rate else { return };
-        if seconds(now - received) > HEART_RATE_STALE_SECONDS {
-            return;
-        }
+        let Some(bpm) = self.heart_rate(now) else { return };
         let easy = bpm < self.easy_heart_rate_max;
         let Some(session) = self.current.as_mut() else { return };
         let secs = seconds(now - previous).min(MAX_HEART_RATE_STEP_SECONDS);
