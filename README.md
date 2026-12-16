@@ -54,7 +54,8 @@ is worn, each session also records the heart rate while pedaling.
   {"show": true, "state": "pedaling", "cadence": 72, "session_minutes": 3, "today_minutes": 21}
   ```
 
-  `state` is `"pedaling"` or `"stopped"`.
+  `state` is `"pedaling"` or `"stopped"`. While pedaling with the armband,
+  `"heart_rate": 118` is added (left out when stopped or without a fresh value).
 - Power is only an estimate, `k * cadence^2`, good for comparing days with
   each other. `k` is applied when reading, so changing it recomputes every
   past session.

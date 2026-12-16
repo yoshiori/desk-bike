@@ -15,6 +15,9 @@ pub struct LiveStatus {
     pub cadence: u32,
     pub session_minutes: u32,
     pub today_minutes: u32,
+    /// The armband's heart rate while pedaling; left out otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heart_rate: Option<u32>,
 }
 
 fn minutes(seconds: f64) -> u32 {
@@ -30,6 +33,7 @@ pub fn live_status(tracker: &SessionTracker, now: Time, saved_today_seconds: f64
         cadence: if pedaling { tracker.cadence(now).round() as u32 } else { 0 },
         session_minutes: minutes(session_seconds),
         today_minutes: minutes(saved_today_seconds + session_seconds),
+        heart_rate: if pedaling { tracker.heart_rate(now).map(u32::from) } else { None },
     }
 }
 
@@ -74,6 +78,25 @@ mod tests {
         pedal(&mut tracker, at(t0(), 60.0), 10, 90.0, 60, 60 * 1024);
         let status = live_status(&tracker, at(t0(), 70.0), 0.0);
         assert!((85..=95).contains(&status.cadence), "{}", status.cadence);
+    }
+
+    #[test]
+    fn pedaling_with_the_armband_shows_the_heart_rate() {
+        let mut tracker = started(60, 60.0);
+        tracker.feed_heart_rate(at(t0(), 59.0), 118);
+        let status = live_status(&tracker, at(t0(), 60.0), 0.0);
+        assert_eq!(status.heart_rate, Some(118));
+        assert!(serde_json::to_string(&status).unwrap().contains(r#""heart_rate":118"#));
+    }
+
+    #[test]
+    fn heart_rate_is_hidden_when_stopped_or_stale() {
+        let mut tracker = started(60, 60.0);
+        tracker.feed_heart_rate(at(t0(), 59.0), 118);
+        assert_eq!(live_status(&tracker, at(t0(), 70.0), 0.0).heart_rate, None); // crank still
+        let mut tracker = started(60, 60.0);
+        tracker.feed_heart_rate(at(t0(), 50.0), 118); // the band stopped sending 10 s ago
+        assert_eq!(live_status(&tracker, at(t0(), 60.0), 0.0).heart_rate, None);
     }
 
     #[test]
