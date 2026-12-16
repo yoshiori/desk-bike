@@ -43,6 +43,8 @@ const TICK: Duration = Duration::from_secs(1);
 /// Notifications stop silently when the link drops, so check it this often.
 const LINK_CHECK: Duration = Duration::from_secs(5);
 const RETRY_DELAY: Duration = Duration::from_secs(5);
+/// Disconnecting on shutdown must not hold up systemd's stop.
+const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Each attempt waits bluez-async's fixed 5 s, so up to 20 s in total.
 const SERVICE_DISCOVERY_ATTEMPTS: u32 = 4;
 
@@ -228,14 +230,38 @@ pub async fn run(config: Config, paths: Paths) -> Result<()> {
     };
     ticker.abort();
     lock(&shared).shutdown();
+    disconnect_ours(&adapter, &config).await;
     info!("stopped");
     result
 }
 
+fn is_cadence_sensor(props: &PeripheralProperties, config: &Config) -> bool {
+    has_name_prefix(props, &config.sensor_name_prefix) || props.services.contains(&CSC_SERVICE_UUID)
+}
+
+fn is_armband(props: &PeripheralProperties, config: &Config) -> bool {
+    has_name_prefix(props, &config.heart_rate_sensor_name_prefix)
+}
+
+/// BlueZ keeps a link after the process that made it exits, and a connected
+/// sensor stops advertising, so the next run could never find it (on
+/// 2026-12-16 the bar stayed empty for minutes after a restart). Dropping the
+/// links on the way out avoids that; find_sensor also picks up any left over.
+async fn disconnect_ours(adapter: &Adapter, config: &Config) {
+    let Ok(peripherals) = adapter.peripherals().await else { return };
+    for peripheral in peripherals {
+        if !peripheral.is_connected().await.unwrap_or(false) {
+            continue;
+        }
+        let Ok(Some(props)) = peripheral.properties().await else { continue };
+        if is_cadence_sensor(&props, config) || is_armband(&props, config) {
+            let _ = timeout(DISCONNECT_TIMEOUT, peripheral.disconnect()).await;
+        }
+    }
+}
+
 async fn record_forever(adapter: &Adapter, config: &Config, shared: &Shared, scans: &Scans) -> Result<()> {
-    let wanted = |props: &PeripheralProperties| {
-        has_name_prefix(props, &config.sensor_name_prefix) || props.services.contains(&CSC_SERVICE_UUID)
-    };
+    let wanted = |props: &PeripheralProperties| is_cadence_sensor(props, config);
     loop {
         let Some(sensor) = find_sensor(adapter, scans, wanted).await? else { continue };
         match stream_readings(&sensor, shared, scans).await {
@@ -258,7 +284,7 @@ async fn record_forever(adapter: &Adapter, config: &Config, shared: &Shared, sca
 
 /// Follows the armband while it is worn; it only adds heart rate to sessions.
 async fn record_heart_rate_forever(adapter: &Adapter, config: &Config, shared: &Shared, scans: &Scans) -> Result<()> {
-    let wanted = |props: &PeripheralProperties| has_name_prefix(props, &config.heart_rate_sensor_name_prefix);
+    let wanted = |props: &PeripheralProperties| is_armband(props, config);
     loop {
         let Some(armband) = find_sensor(adapter, scans, wanted).await? else { continue };
         match stream_heart_rate(&armband, shared, scans).await {
@@ -280,6 +306,28 @@ fn has_name_prefix(props: &PeripheralProperties, prefix: &str) -> bool {
     props.local_name.as_deref().is_some_and(|n| n.starts_with(prefix))
 }
 
+/// A wanted device that is advertising now or already connected. BlueZ
+/// remembers devices it saw before; RSSI is only set for ones advertising
+/// right now.
+fn usable(props: &PeripheralProperties, connected: bool, wanted: impl Fn(&PeripheralProperties) -> bool) -> bool {
+    (connected || props.rssi.is_some()) && wanted(props)
+}
+
+/// A wanted device already connected in BlueZ (left by an earlier run).
+async fn already_connected(adapter: &Adapter, wanted: &impl Fn(&PeripheralProperties) -> bool) -> Option<Peripheral> {
+    for peripheral in adapter.peripherals().await.ok()? {
+        if !peripheral.is_connected().await.unwrap_or(false) {
+            continue;
+        }
+        let Ok(Some(props)) = peripheral.properties().await else { continue };
+        if usable(&props, true, wanted) {
+            info!("{} is already connected; using that link", peripheral.address());
+            return Some(peripheral);
+        }
+    }
+    None
+}
+
 /// The first advertising device that `wanted` accepts, or None when nothing
 /// showed up in time.
 async fn find_sensor(
@@ -287,6 +335,9 @@ async fn find_sensor(
     scans: &Scans,
     wanted: impl Fn(&PeripheralProperties) -> bool,
 ) -> Result<Option<Peripheral>> {
+    if let Some(peripheral) = already_connected(adapter, &wanted).await {
+        return Ok(Some(peripheral));
+    }
     let mut events = adapter.events().await.context("cannot watch Bluetooth events")?;
     scans.start(adapter).await?;
     let found = timeout(SCAN_TIMEOUT, async {
@@ -294,9 +345,7 @@ async fn find_sensor(
             let (CentralEvent::DeviceDiscovered(id) | CentralEvent::DeviceUpdated(id)) = event else { continue };
             let Ok(peripheral) = adapter.peripheral(&id).await else { continue };
             let Ok(Some(props)) = peripheral.properties().await else { continue };
-            // BlueZ remembers devices it saw before; RSSI is only set for ones
-            // advertising right now.
-            if props.rssi.is_some() && wanted(&props) {
+            if usable(&props, false, &wanted) {
                 return Some(peripheral);
             }
         }
@@ -330,7 +379,9 @@ async fn discover_services(sensor: &Peripheral) -> Result<()> {
 /// Connects and reads the services, one device at a time.
 async fn connect(device: &Peripheral, scans: &Scans) -> Result<()> {
     let _one_at_a_time = scans.connecting.lock().await;
-    timeout(CONNECT_TIMEOUT, device.connect()).await.context("timed out connecting")??;
+    if !device.is_connected().await.unwrap_or(false) {
+        timeout(CONNECT_TIMEOUT, device.connect()).await.context("timed out connecting")??;
+    }
     discover_services(device).await
 }
 
@@ -420,5 +471,40 @@ async fn follow(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn props(name: &str, rssi: Option<i16>) -> PeripheralProperties {
+        PeripheralProperties { local_name: Some(name.into()), rssi, ..Default::default() }
+    }
+
+    fn cadence(props: &PeripheralProperties) -> bool {
+        has_name_prefix(props, "CYCPLUS")
+    }
+
+    #[test]
+    fn an_advertising_sensor_is_usable() {
+        assert!(usable(&props("CYCPLUS C3", Some(-60)), false, cadence));
+    }
+
+    #[test]
+    fn a_sensor_left_connected_is_usable_although_it_does_not_advertise() {
+        // A restart leaves the link to the previous process in BlueZ, and a
+        // connected sensor stops advertising.
+        assert!(usable(&props("CYCPLUS C3", None), true, cadence));
+    }
+
+    #[test]
+    fn a_remembered_sensor_that_is_away_is_not_usable() {
+        assert!(!usable(&props("CYCPLUS C3", None), false, cadence));
+    }
+
+    #[test]
+    fn other_devices_are_not_usable() {
+        assert!(!usable(&props("HW9 16906", Some(-60)), true, cadence));
     }
 }
