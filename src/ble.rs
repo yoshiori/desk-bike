@@ -1,5 +1,9 @@
-//! The recording loop: find the sensor, stay subscribed, write sessions and the
-//! live status.
+//! The recording loop: find the sensors, stay subscribed, write sessions and
+//! the live status.
+//!
+//! The cadence sensor and the heart rate armband are followed by two tasks
+//! that share one Bluetooth scan. The armband is optional: without it,
+//! sessions are saved without heart rate.
 //!
 //! The sensor sleeps (stops advertising) when the crank is still, so this
 //! keeps scanning until it shows up again. All decisions about sessions live
@@ -11,7 +15,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use btleplug::api::bleuuid::uuid_from_u16;
-use btleplug::api::{Central, CentralEvent, Manager as _, Peripheral as _, ScanFilter};
+use btleplug::api::{Central, CentralEvent, Manager as _, Peripheral as _, PeripheralProperties, ScanFilter};
 use btleplug::platform::{Adapter, Manager, Peripheral};
 use chrono::{Local, NaiveDate};
 use futures::StreamExt;
@@ -22,6 +26,7 @@ use uuid::Uuid;
 
 use crate::config::Config;
 use crate::csc::{CrankReading, parse_battery_level, parse_measurement};
+use crate::hrm::parse_heart_rate;
 use crate::live::live_status;
 use crate::session::{Session, SessionTracker, Time};
 use crate::store::{append_session, load_last_reading, read_sessions, save_last_reading, write_atomically};
@@ -29,6 +34,7 @@ use crate::store::{append_session, load_last_reading, read_sessions, save_last_r
 const CSC_SERVICE_UUID: Uuid = uuid_from_u16(0x1816);
 const CSC_MEASUREMENT_UUID: Uuid = uuid_from_u16(0x2A5B);
 const BATTERY_LEVEL_UUID: Uuid = uuid_from_u16(0x2A19);
+const HEART_RATE_MEASUREMENT_UUID: Uuid = uuid_from_u16(0x2A37);
 
 const SCAN_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -60,21 +66,23 @@ struct Recorder {
 }
 
 impl Recorder {
-    fn new(paths: Paths) -> Self {
+    fn new(paths: Paths, easy_heart_rate_max: u16) -> Self {
         // The sensor's counters from the last run let the first connection
         // count revolutions made while the sensor was waking up and connecting.
         let last = load_last_reading(&paths.sensor_state);
-        Recorder { tracker: SessionTracker::new(last), paths, today: None, saved_today_seconds: 0.0, saved_reading: last }
+        let tracker = SessionTracker::new(last).with_easy_heart_rate_max(easy_heart_rate_max);
+        Recorder { tracker, paths, today: None, saved_today_seconds: 0.0, saved_reading: last }
     }
 
     fn save(&mut self, session: Session) {
         match append_session(&self.paths.sessions, &session) {
             Ok(()) => info!(
-                "saved session {}: {:.0} s, {} revs, {:.0} rpm",
+                "saved session {}: {:.0} s, {} revs, {:.0} rpm, heart rate {}",
                 session.start.format("%Y-%m-%dT%H:%M:%S%:z"),
                 session.moving_seconds,
                 session.revolutions,
-                session.average_cadence()
+                session.average_cadence(),
+                session.average_heart_rate().map_or("none".to_string(), |bpm| format!("{bpm:.0} bpm"))
             ),
             Err(e) => warn!("could not append the session to {}: {e}. It is lost.", self.paths.sessions.display()),
         }
@@ -146,12 +154,42 @@ impl Recorder {
 
 type Shared = Arc<Mutex<Recorder>>;
 
+/// BlueZ has one discovery per client: the first task that looks for a sensor
+/// starts the scan and the last one to finish stops it, so neither stops the
+/// other's search.
+#[derive(Default)]
+struct Scans {
+    searching: tokio::sync::Mutex<usize>,
+    /// BlueZ answers "In Progress" to a second connection attempt while one is
+    /// running, so the sensor and the armband connect one at a time.
+    connecting: tokio::sync::Mutex<()>,
+}
+
+impl Scans {
+    async fn start(&self, adapter: &Adapter) -> Result<()> {
+        let mut searching = self.searching.lock().await;
+        if *searching == 0 {
+            adapter.start_scan(ScanFilter::default()).await.context("cannot start a Bluetooth scan")?;
+        }
+        *searching += 1;
+        Ok(())
+    }
+
+    async fn stop(&self, adapter: &Adapter) {
+        let mut searching = self.searching.lock().await;
+        *searching = searching.saturating_sub(1);
+        if *searching == 0 {
+            let _ = adapter.stop_scan().await;
+        }
+    }
+}
+
 fn lock(shared: &Shared) -> std::sync::MutexGuard<'_, Recorder> {
     shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 pub async fn run(config: Config, paths: Paths) -> Result<()> {
-    let shared: Shared = Arc::new(Mutex::new(Recorder::new(paths)));
+    let shared: Shared = Arc::new(Mutex::new(Recorder::new(paths, config.easy_heart_rate_max)));
     let manager = Manager::new().await.context("cannot reach BlueZ over D-Bus; is bluetoothd running?")?;
     let adapter = manager
         .adapters()
@@ -171,10 +209,20 @@ pub async fn run(config: Config, paths: Paths) -> Result<()> {
         })
     };
 
-    info!("waiting for a sensor named {}* (spin the crank to wake it)", config.sensor_name_prefix);
+    info!(
+        "waiting for a sensor named {}* (spin the crank to wake it) and an armband named {}*",
+        config.sensor_name_prefix, config.heart_rate_sensor_name_prefix
+    );
+    let scans = Scans::default();
     let mut terminate = signal(SignalKind::terminate()).context("cannot listen for SIGTERM")?;
     let result = tokio::select! {
-        result = record_forever(&adapter, &config, &shared) => result,
+        result = async {
+            tokio::try_join!(
+                record_forever(&adapter, &config, &shared, &scans),
+                record_heart_rate_forever(&adapter, &config, &shared, &scans),
+            )
+            .map(|_| ())
+        } => result,
         _ = tokio::signal::ctrl_c() => Ok(()),
         _ = terminate.recv() => Ok(()),
     };
@@ -184,10 +232,13 @@ pub async fn run(config: Config, paths: Paths) -> Result<()> {
     result
 }
 
-async fn record_forever(adapter: &Adapter, config: &Config, shared: &Shared) -> Result<()> {
+async fn record_forever(adapter: &Adapter, config: &Config, shared: &Shared, scans: &Scans) -> Result<()> {
+    let wanted = |props: &PeripheralProperties| {
+        has_name_prefix(props, &config.sensor_name_prefix) || props.services.contains(&CSC_SERVICE_UUID)
+    };
     loop {
-        let Some(sensor) = find_sensor(adapter, &config.sensor_name_prefix).await? else { continue };
-        match stream_readings(&sensor, shared).await {
+        let Some(sensor) = find_sensor(adapter, scans, wanted).await? else { continue };
+        match stream_readings(&sensor, shared, scans).await {
             Ok(()) => info!("disconnected from {}", sensor.address()),
             Err(e) => {
                 warn!(
@@ -205,10 +256,39 @@ async fn record_forever(adapter: &Adapter, config: &Config, shared: &Shared) -> 
     }
 }
 
-/// The first advertising sensor, or None when nothing showed up in time.
-async fn find_sensor(adapter: &Adapter, name_prefix: &str) -> Result<Option<Peripheral>> {
+/// Follows the armband while it is worn; it only adds heart rate to sessions.
+async fn record_heart_rate_forever(adapter: &Adapter, config: &Config, shared: &Shared, scans: &Scans) -> Result<()> {
+    let wanted = |props: &PeripheralProperties| has_name_prefix(props, &config.heart_rate_sensor_name_prefix);
+    loop {
+        let Some(armband) = find_sensor(adapter, scans, wanted).await? else { continue };
+        match stream_heart_rate(&armband, shared, scans).await {
+            Ok(()) => info!("disconnected from the armband {}", armband.address()),
+            Err(e) => {
+                warn!(
+                    "armband {} failed: {e:#}. Retrying in {} s; sessions are saved without heart rate meanwhile.",
+                    armband.address(),
+                    RETRY_DELAY.as_secs()
+                );
+                sleep(RETRY_DELAY).await;
+            }
+        }
+        let _ = armband.disconnect().await;
+    }
+}
+
+fn has_name_prefix(props: &PeripheralProperties, prefix: &str) -> bool {
+    props.local_name.as_deref().is_some_and(|n| n.starts_with(prefix))
+}
+
+/// The first advertising device that `wanted` accepts, or None when nothing
+/// showed up in time.
+async fn find_sensor(
+    adapter: &Adapter,
+    scans: &Scans,
+    wanted: impl Fn(&PeripheralProperties) -> bool,
+) -> Result<Option<Peripheral>> {
     let mut events = adapter.events().await.context("cannot watch Bluetooth events")?;
-    adapter.start_scan(ScanFilter::default()).await.context("cannot start a Bluetooth scan")?;
+    scans.start(adapter).await?;
     let found = timeout(SCAN_TIMEOUT, async {
         while let Some(event) = events.next().await {
             let (CentralEvent::DeviceDiscovered(id) | CentralEvent::DeviceUpdated(id)) = event else { continue };
@@ -216,9 +296,7 @@ async fn find_sensor(adapter: &Adapter, name_prefix: &str) -> Result<Option<Peri
             let Ok(Some(props)) = peripheral.properties().await else { continue };
             // BlueZ remembers devices it saw before; RSSI is only set for ones
             // advertising right now.
-            let advertising = props.rssi.is_some();
-            let named = props.local_name.as_deref().is_some_and(|n| n.starts_with(name_prefix));
-            if advertising && (named || props.services.contains(&CSC_SERVICE_UUID)) {
+            if props.rssi.is_some() && wanted(&props) {
                 return Some(peripheral);
             }
         }
@@ -227,7 +305,7 @@ async fn find_sensor(adapter: &Adapter, name_prefix: &str) -> Result<Option<Peri
     .await
     .ok()
     .flatten();
-    let _ = adapter.stop_scan().await;
+    scans.stop(adapter).await;
     Ok(found)
 }
 
@@ -247,6 +325,13 @@ async fn discover_services(sensor: &Peripheral) -> Result<()> {
             Err(e) => return Err(e).context("cannot read the sensor's services"),
         }
     }
+}
+
+/// Connects and reads the services, one device at a time.
+async fn connect(device: &Peripheral, scans: &Scans) -> Result<()> {
+    let _one_at_a_time = scans.connecting.lock().await;
+    timeout(CONNECT_TIMEOUT, device.connect()).await.context("timed out connecting")??;
+    discover_services(device).await
 }
 
 /// The sensor's battery level, read once per connection. Missing or failing is
@@ -269,15 +354,14 @@ async fn read_battery(sensor: &Peripheral) -> Option<u8> {
 }
 
 /// Feeds notifications to the tracker until the link drops.
-async fn stream_readings(sensor: &Peripheral, shared: &Shared) -> Result<()> {
-    timeout(CONNECT_TIMEOUT, sensor.connect()).await.context("timed out connecting")??;
-    discover_services(sensor).await?;
+async fn stream_readings(sensor: &Peripheral, shared: &Shared, scans: &Scans) -> Result<()> {
+    connect(sensor, scans).await?;
     let measurement = sensor
         .characteristics()
         .into_iter()
         .find(|c| c.uuid == CSC_MEASUREMENT_UUID)
         .context("the sensor has no CSC measurement; is it a cadence sensor?")?;
-    let mut notifications = sensor.notifications().await?;
+    let notifications = sensor.notifications().await?;
     sensor.subscribe(&measurement).await.context("cannot subscribe to cadence notifications")?;
     let name = sensor.properties().await.ok().flatten().and_then(|p| p.local_name).unwrap_or_default();
     info!("connected to {name} ({})", sensor.address());
@@ -286,20 +370,52 @@ async fn stream_readings(sensor: &Peripheral, shared: &Shared) -> Result<()> {
         lock(shared).tracker.set_battery(percent);
     }
 
+    follow(sensor, CSC_MEASUREMENT_UUID, notifications, |value| {
+        if let Some(reading) = parse_measurement(value) {
+            lock(shared).tracker.feed(now(), reading);
+        }
+    })
+    .await
+}
+
+/// Feeds the armband's heart rate to the tracker until the link drops.
+async fn stream_heart_rate(armband: &Peripheral, shared: &Shared, scans: &Scans) -> Result<()> {
+    connect(armband, scans).await?;
+    let measurement = armband
+        .characteristics()
+        .into_iter()
+        .find(|c| c.uuid == HEART_RATE_MEASUREMENT_UUID)
+        .context("the armband has no heart rate measurement; is it a heart rate monitor?")?;
+    let notifications = armband.notifications().await?;
+    armband.subscribe(&measurement).await.context("cannot subscribe to heart rate notifications")?;
+    let name = armband.properties().await.ok().flatten().and_then(|p| p.local_name).unwrap_or_default();
+    info!("connected to the armband {name} ({})", armband.address());
+    follow(armband, HEART_RATE_MEASUREMENT_UUID, notifications, |value| {
+        if let Some(bpm) = parse_heart_rate(value) {
+            lock(shared).tracker.feed_heart_rate(now(), bpm);
+        }
+    })
+    .await
+}
+
+/// Passes each notification of `uuid` to `on_value` until the link drops.
+/// Notifications stop silently when the link drops, so the link is checked too.
+async fn follow(
+    device: &Peripheral,
+    uuid: Uuid,
+    mut notifications: impl futures::Stream<Item = btleplug::api::ValueNotification> + Unpin,
+    mut on_value: impl FnMut(&[u8]),
+) -> Result<()> {
     let mut link_check = interval(LINK_CHECK);
     loop {
         tokio::select! {
             notification = notifications.next() => match notification {
-                Some(n) if n.uuid == CSC_MEASUREMENT_UUID => {
-                    if let Some(reading) = parse_measurement(&n.value) {
-                        lock(shared).tracker.feed(now(), reading);
-                    }
-                }
+                Some(n) if n.uuid == uuid => on_value(&n.value),
                 Some(_) => {}
                 None => return Ok(()),
             },
             _ = link_check.tick() => {
-                if !sensor.is_connected().await.unwrap_or(false) {
+                if !device.is_connected().await.unwrap_or(false) {
                     return Ok(());
                 }
             }

@@ -11,6 +11,11 @@
 //! ~25 s, which lost 25 of 60 seconds in a test on 2026-11-17. Their time is
 //! not known, so it is estimated from the session's measured cadence.
 //!
+//! Heart rate, when an armband is connected, is sampled once a tick while
+//! the crank turns. Sessions keep seconds with a heart rate, the integral of
+//! bpm over them and the seconds below the easy limit (the cycling plan's
+//! easy rides stay under HR 135), so averages add up across sessions.
+//!
 //! Power is not stored: an exercise bike's magnetic brake takes roughly
 //! power = k * cadence^2 at a fixed dial, and k is a guess. Sessions keep the
 //! integral of cadence^2 over time instead, so watts and kJ can be recomputed
@@ -41,6 +46,11 @@ const FALLBACK_CADENCE_RPM: f64 = 60.0;
 /// STOPPED_AFTER (slower than 15 rpm) the crank counts as still.
 const CADENCE_WINDOW_SECONDS: f64 = 5.0;
 const STOPPED_AFTER_SECONDS: f64 = 4.0;
+/// An armband sends about once a second; an older value means it stopped.
+pub const HEART_RATE_STALE_SECONDS: f64 = 5.0;
+/// A late tick (suspend, a busy PC) must not stretch one heart rate value.
+const MAX_HEART_RATE_STEP_SECONDS: f64 = 2.0;
+pub const DEFAULT_EASY_HEART_RATE_MAX: u16 = 135;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Session {
@@ -54,6 +64,15 @@ pub struct Session {
     /// Lets a flaky sensor be told apart from a weak battery afterwards.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub battery: Option<u8>,
+    /// Seconds of pedaling with a heart rate from the armband.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub heart_rate_seconds: f64,
+    /// Integral of heart rate (bpm) over those seconds.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub heart_rate_bpm_seconds: f64,
+    /// Of those, seconds below the easy limit.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub easy_heart_rate_seconds: f64,
     /// Counted from the sensor's counter; their time is not estimated yet.
     #[serde(skip)]
     unseen_revolutions: u32,
@@ -64,12 +83,20 @@ pub struct Session {
 
 impl Session {
     pub fn new(start: Time, end: Time, revolutions: u32, moving_seconds: f64, cadence_sq_seconds: f64) -> Self {
-        Session { start, end, revolutions, moving_seconds, cadence_sq_seconds, battery: None, unseen_revolutions: 0, starts_unseen: false }
+        Session { start, end, revolutions, moving_seconds, cadence_sq_seconds, battery: None, heart_rate_seconds: 0.0, heart_rate_bpm_seconds: 0.0, easy_heart_rate_seconds: 0.0, unseen_revolutions: 0, starts_unseen: false }
+    }
+
+    pub fn average_heart_rate(&self) -> Option<f64> {
+        (self.heart_rate_seconds > 0.0).then(|| self.heart_rate_bpm_seconds / self.heart_rate_seconds)
     }
 
     pub fn average_cadence(&self) -> f64 {
         if self.moving_seconds == 0.0 { 0.0 } else { self.revolutions as f64 * SECONDS_PER_MINUTE / self.moving_seconds }
     }
+}
+
+fn is_zero(value: &f64) -> bool {
+    *value == 0.0
 }
 
 fn seconds(delta: TimeDelta) -> f64 {
@@ -92,6 +119,10 @@ pub struct SessionTracker {
     /// (received at, revolutions, seconds) of recent measured revolutions
     recent: VecDeque<(Time, u32, f64)>,
     battery: Option<u8>,
+    /// (received at, bpm) of the armband's latest value.
+    heart_rate: Option<(Time, u16)>,
+    last_tick: Option<Time>,
+    easy_heart_rate_max: u16,
 }
 
 impl Default for SessionTracker {
@@ -111,6 +142,9 @@ impl SessionTracker {
             last_revolution_at: None,
             recent: VecDeque::new(),
             battery: None,
+            heart_rate: None,
+            last_tick: None,
+            easy_heart_rate_max: DEFAULT_EASY_HEART_RATE_MAX,
         }
     }
 
@@ -130,6 +164,39 @@ impl SessionTracker {
     /// only to count revolutions made while disconnected.
     pub fn reset_baseline(&mut self) {
         self.connecting = true;
+    }
+
+    pub fn with_easy_heart_rate_max(mut self, bpm: u16) -> Self {
+        self.easy_heart_rate_max = bpm;
+        self
+    }
+
+    pub fn feed_heart_rate(&mut self, now: Time, bpm: u16) {
+        self.heart_rate = Some((now, bpm));
+    }
+
+    /// Adds the time since the last tick to the open session's heart rate,
+    /// while the crank turns and the armband's value is fresh.
+    fn sample_heart_rate(&mut self, now: Time) {
+        let Some(previous) = self.last_tick.replace(now) else { return };
+        if !self.is_pedaling(now) {
+            return;
+        }
+        let Some((received, bpm)) = self.heart_rate else { return };
+        if seconds(now - received) > HEART_RATE_STALE_SECONDS {
+            return;
+        }
+        let easy = bpm < self.easy_heart_rate_max;
+        let Some(session) = self.current.as_mut() else { return };
+        let secs = seconds(now - previous).min(MAX_HEART_RATE_STEP_SECONDS);
+        if secs <= 0.0 {
+            return;
+        }
+        session.heart_rate_seconds += secs;
+        session.heart_rate_bpm_seconds += bpm as f64 * secs;
+        if easy {
+            session.easy_heart_rate_seconds += secs;
+        }
     }
 
     /// Records the sensor's battery level; saved sessions carry the latest.
@@ -205,6 +272,7 @@ impl SessionTracker {
 
     /// Returns the session that ended because the crank stopped, if any.
     pub fn tick(&mut self, now: Time) -> Option<Session> {
+        self.sample_heart_rate(now);
         let still = self.last_revolution_at.is_some_and(|at| now - at >= self.end_after);
         if self.current.is_some() && still { self.close() } else { None }
     }
@@ -358,6 +426,99 @@ pub(crate) mod tests {
         pedal(&mut tracker, midnight(), 60, 60.0, revs, event);
         let after = tracker.close().expect("the part after midnight");
         assert_eq!((before.battery, after.battery), (Some(62), Some(62)));
+    }
+
+    /// Pedals at 60 rpm for `secs` seconds with the armband sending `bpm(second)`,
+    /// ticking once a second like the recorder does.
+    fn ride_with_heart_rate(secs: u32, bpm: impl Fn(u32) -> u16) -> SessionTracker {
+        let mut tracker = SessionTracker::default();
+        tracker.feed(t0(), reading(0, 0));
+        let (mut revs, mut event) = (0, 0);
+        for second in 0..secs {
+            let now = at(t0(), second as f64);
+            tracker.feed_heart_rate(now, bpm(second));
+            (revs, event) = pedal(&mut tracker, now, 1, 60.0, revs, event);
+            assert!(tracker.tick(at(t0(), second as f64 + 1.0)).is_none());
+        }
+        tracker
+    }
+
+    #[test]
+    fn heart_rate_while_pedaling_is_averaged() {
+        let mut tracker = ride_with_heart_rate(60, |_| 120);
+        let session = finish(&mut tracker, at(t0(), 600.0));
+        approx(session.heart_rate_seconds, 60.0, 2.0);
+        approx(session.average_heart_rate().unwrap(), 120.0, 0.01);
+        approx(session.easy_heart_rate_seconds, session.heart_rate_seconds, 0.01);
+    }
+
+    #[test]
+    fn easy_seconds_count_only_below_the_limit() {
+        let mut tracker = ride_with_heart_rate(60, |second| if second < 30 { 130 } else { 140 });
+        let session = finish(&mut tracker, at(t0(), 600.0));
+        approx(session.easy_heart_rate_seconds, 30.0, 2.0);
+        approx(session.average_heart_rate().unwrap(), 135.0, 2.0);
+    }
+
+    #[test]
+    fn easy_limit_is_configurable() {
+        let mut tracker = ride_with_heart_rate(0, |_| 0).with_easy_heart_rate_max(150);
+        tracker.feed_heart_rate(t0(), 140);
+        let (mut revs, mut event) = (0, 0);
+        for second in 0..60 {
+            let now = at(t0(), second as f64);
+            tracker.feed_heart_rate(now, 140);
+            (revs, event) = pedal(&mut tracker, now, 1, 60.0, revs, event);
+            tracker.tick(at(t0(), second as f64 + 1.0));
+        }
+        let session = finish(&mut tracker, at(t0(), 600.0));
+        approx(session.easy_heart_rate_seconds, session.heart_rate_seconds, 0.01);
+        assert!(session.heart_rate_seconds > 50.0);
+    }
+
+    #[test]
+    fn without_the_armband_a_session_has_no_heart_rate() {
+        let mut tracker = started(60, 60.0);
+        let session = finish(&mut tracker, at(t0(), 600.0));
+        assert_eq!(session.heart_rate_seconds, 0.0);
+        assert_eq!(session.average_heart_rate(), None);
+        let json = serde_json::to_string(&session).unwrap();
+        assert!(!json.contains("heart_rate"), "{json}");
+    }
+
+    #[test]
+    fn old_lines_without_heart_rate_still_load() {
+        let line = r#"{"start":"2026-11-17T19:55:25+09:00","end":"2026-11-17T19:56:03+09:00","revolutions":38,"moving_seconds":38.7,"cadence_sq_seconds":134512.4}"#;
+        let session: Session = serde_json::from_str(line).unwrap();
+        assert_eq!(session.average_heart_rate(), None);
+    }
+
+    #[test]
+    fn a_stale_heart_rate_is_not_used() {
+        let mut tracker = ride_with_heart_rate(0, |_| 0);
+        let (mut revs, mut event) = (0, 0);
+        tracker.feed_heart_rate(t0(), 120); // the band then stops sending
+        for second in 0..60 {
+            (revs, event) = pedal(&mut tracker, at(t0(), second as f64), 1, 60.0, revs, event);
+            tracker.tick(at(t0(), second as f64 + 1.0));
+        }
+        let session = finish(&mut tracker, at(t0(), 600.0));
+        assert!(session.heart_rate_seconds <= HEART_RATE_STALE_SECONDS + 1.0, "{}", session.heart_rate_seconds);
+    }
+
+    #[test]
+    fn heart_rate_after_pedaling_stops_is_not_counted() {
+        let mut tracker = ride_with_heart_rate(60, |_| 120);
+        for second in 61..170 {
+            let now = at(t0(), second as f64);
+            tracker.feed_heart_rate(now, 100);
+            tracker.tick(now);
+        }
+        let session = finish(&mut tracker, at(t0(), 600.0));
+        // The crank counts as turning for STOPPED_AFTER_SECONDS after the
+        // last revolution (as on the bar), so a few seconds more are kept.
+        approx(session.heart_rate_seconds, 60.0, 1.0 + STOPPED_AFTER_SECONDS);
+        approx(session.average_heart_rate().unwrap(), 120.0, 2.0);
     }
 
     #[test]
