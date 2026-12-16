@@ -11,6 +11,9 @@ Tested with an Alinco Aero Magnetic Bike Mini and a CYCPLUS C3 in cadence mode
 on Linux (BlueZ). Any sensor that implements the standard Cycling Speed and
 Cadence service (0x1816) with crank data should work.
 
+Heart rate is optional: when a heart rate armband (tested with a COOSPO HW9)
+is worn, each session also records the heart rate while pedaling.
+
 ## How it works
 
 - A session starts with the first crank revolution and ends after 2 minutes
@@ -27,6 +30,17 @@ Cadence service (0x1816) with crank data should work.
   `battery` is the sensor's battery level (%), read once per connection
   through the standard Battery Service (0x2A19). It is the latest reading
   when the session is saved, and is left out when the sensor has none.
+
+  With the armband, a session also has
+  `"heart_rate_seconds": 600.0, "heart_rate_bpm_seconds": 70800.0, "easy_heart_rate_seconds": 580.0`:
+  seconds of pedaling with a heart rate, the integral of bpm over them
+  (average = `heart_rate_bpm_seconds / heart_rate_seconds`, here 118 bpm) and
+  the seconds below `easy_heart_rate_max`. The fields are left out without
+  the armband.
+- The armband is found by name only (`HW9` by default), never by the Heart
+  Rate service, so a chest strap nearby stays free for a bike computer. It
+  is followed alongside the cadence sensor; heart rate counts only while the
+  crank turns, and a value older than 5 s is not used.
 
 - The sensor only advertises once the crank turns, and connecting takes
   20-30 s. Revolutions made meanwhile are recovered from the sensor's
@@ -119,6 +133,8 @@ Optional `~/.config/desk-bike/config.toml`:
 ```toml
 power_coefficient = 0.015      # W per rpm^2 (60 rpm ~= 54 W)
 sensor_name_prefix = "CYCPLUS" # or any sensor advertising the CSC service
+heart_rate_sensor_name_prefix = "HW9" # the armband's advertised name
+easy_heart_rate_max = 135      # heart rate below this counts as easy
 ```
 
 ## License

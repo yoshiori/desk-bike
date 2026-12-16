@@ -9,23 +9,36 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
+use crate::session::DEFAULT_EASY_HEART_RATE_MAX;
+
 /// Guess for the Alinco Aero Magnetic Bike Mini at its usual dial position
 /// (between 2 and 3): power ~= k * cadence^2, so 60 rpm ~= 54 W. Nobody has
 /// measured it; it only makes days comparable with each other. Change it in
 /// config.toml and every past session is recomputed.
 pub const DEFAULT_POWER_COEFFICIENT: f64 = 0.015;
 pub const DEFAULT_SENSOR_NAME_PREFIX: &str = "CYCPLUS";
+/// The COOSPO HW9 armband. Matched by name only, not by the Heart Rate
+/// service: a chest strap nearby must stay free for the bike computer.
+pub const DEFAULT_HEART_RATE_SENSOR_NAME_PREFIX: &str = "HW9";
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub power_coefficient: f64,
     pub sensor_name_prefix: String,
+    pub heart_rate_sensor_name_prefix: String,
+    /// Heart rate below this counts as easy (the cycling plan's easy rides).
+    pub easy_heart_rate_max: u16,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { power_coefficient: DEFAULT_POWER_COEFFICIENT, sensor_name_prefix: DEFAULT_SENSOR_NAME_PREFIX.into() }
+        Config {
+            power_coefficient: DEFAULT_POWER_COEFFICIENT,
+            sensor_name_prefix: DEFAULT_SENSOR_NAME_PREFIX.into(),
+            heart_rate_sensor_name_prefix: DEFAULT_HEART_RATE_SENSOR_NAME_PREFIX.into(),
+            easy_heart_rate_max: DEFAULT_EASY_HEART_RATE_MAX,
+        }
     }
 }
 
@@ -36,7 +49,7 @@ pub fn load_config(path: &Path) -> Result<Config> {
         Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
     };
     toml::from_str(&text).with_context(|| {
-        format!("{} is not valid; expected power_coefficient = <number> and sensor_name_prefix = \"<text>\"", path.display())
+        format!("{} is not valid; expected power_coefficient = <number>, sensor_name_prefix = \"<text>\", heart_rate_sensor_name_prefix = \"<text>\" and easy_heart_rate_max = <bpm>", path.display())
     })
 }
 
@@ -90,6 +103,8 @@ mod tests {
         assert_eq!(config, Config::default());
         assert_eq!(config.power_coefficient, DEFAULT_POWER_COEFFICIENT);
         assert_eq!(config.sensor_name_prefix, "CYCPLUS");
+        assert_eq!(config.heart_rate_sensor_name_prefix, "HW9");
+        assert_eq!(config.easy_heart_rate_max, 135);
     }
 
     #[test]
@@ -97,7 +112,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         fs::write(&path, "power_coefficient = 0.02\nsensor_name_prefix = \"Wahoo\"\n").unwrap();
-        assert_eq!(load_config(&path).unwrap(), Config { power_coefficient: 0.02, sensor_name_prefix: "Wahoo".into() });
+        assert_eq!(
+            load_config(&path).unwrap(),
+            Config { power_coefficient: 0.02, sensor_name_prefix: "Wahoo".into(), ..Config::default() }
+        );
+    }
+
+    #[test]
+    fn reads_heart_rate_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "heart_rate_sensor_name_prefix = \"Polar\"\neasy_heart_rate_max = 130\n").unwrap();
+        let config = load_config(&path).unwrap();
+        assert_eq!((config.heart_rate_sensor_name_prefix.as_str(), config.easy_heart_rate_max), ("Polar", 130));
     }
 
     #[test]

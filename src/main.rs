@@ -4,6 +4,7 @@
 mod ble;
 mod config;
 mod csc;
+mod hrm;
 mod live;
 mod report;
 mod session;
