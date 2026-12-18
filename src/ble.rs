@@ -19,7 +19,7 @@ use btleplug::api::{Central, CentralEvent, Manager as _, Peripheral as _, Periph
 use btleplug::platform::{Adapter, Manager, Peripheral};
 use chrono::{Local, NaiveDate};
 use futures::StreamExt;
-use log::{info, warn};
+use log::{debug, info, warn};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::time::{interval, sleep, timeout};
 use uuid::Uuid;
@@ -156,6 +156,23 @@ impl Recorder {
 
 type Shared = Arc<Mutex<Recorder>>;
 
+/// Starting and stopping the Bluetooth scan; a trait so Scans can be tested
+/// without BlueZ.
+trait Scanner {
+    async fn start(&self) -> Result<()>;
+    async fn stop(&self);
+}
+
+impl Scanner for Adapter {
+    async fn start(&self) -> Result<()> {
+        self.start_scan(ScanFilter::default()).await.context("cannot start a Bluetooth scan")
+    }
+
+    async fn stop(&self) {
+        let _ = self.stop_scan().await;
+    }
+}
+
 /// BlueZ has one discovery per client: the first task that looks for a sensor
 /// starts the scan and the last one to finish stops it, so neither stops the
 /// other's search.
@@ -168,20 +185,25 @@ struct Scans {
 }
 
 impl Scans {
-    async fn start(&self, adapter: &Adapter) -> Result<()> {
+    /// The sensor and the armband search in turns that overlap, so the count
+    /// rarely drops to 0. A search that joins another restarts the scan, so a
+    /// scan BlueZ ended on its own does not stay off for good (on 2026-12-18
+    /// nothing was found for 14 hours until a restart).
+    async fn start(&self, scanner: &impl Scanner) -> Result<()> {
         let mut searching = self.searching.lock().await;
-        if *searching == 0 {
-            adapter.start_scan(ScanFilter::default()).await.context("cannot start a Bluetooth scan")?;
+        if *searching > 0 {
+            scanner.stop().await;
         }
+        scanner.start().await?;
         *searching += 1;
         Ok(())
     }
 
-    async fn stop(&self, adapter: &Adapter) {
+    async fn stop(&self, scanner: &impl Scanner) {
         let mut searching = self.searching.lock().await;
         *searching = searching.saturating_sub(1);
         if *searching == 0 {
-            let _ = adapter.stop_scan().await;
+            scanner.stop().await;
         }
     }
 }
@@ -263,7 +285,7 @@ async fn disconnect_ours(adapter: &Adapter, config: &Config) {
 async fn record_forever(adapter: &Adapter, config: &Config, shared: &Shared, scans: &Scans) -> Result<()> {
     let wanted = |props: &PeripheralProperties| is_cadence_sensor(props, config);
     loop {
-        let Some(sensor) = find_sensor(adapter, scans, wanted).await? else { continue };
+        let Some(sensor) = find_sensor(adapter, scans, "the sensor", wanted).await? else { continue };
         match stream_readings(&sensor, shared, scans).await {
             Ok(()) => info!("disconnected from {}", sensor.address()),
             Err(e) => {
@@ -286,7 +308,7 @@ async fn record_forever(adapter: &Adapter, config: &Config, shared: &Shared, sca
 async fn record_heart_rate_forever(adapter: &Adapter, config: &Config, shared: &Shared, scans: &Scans) -> Result<()> {
     let wanted = |props: &PeripheralProperties| is_armband(props, config);
     loop {
-        let Some(armband) = find_sensor(adapter, scans, wanted).await? else { continue };
+        let Some(armband) = find_sensor(adapter, scans, "the armband", wanted).await? else { continue };
         match stream_heart_rate(&armband, shared, scans).await {
             Ok(()) => info!("disconnected from the armband {}", armband.address()),
             Err(e) => {
@@ -333,6 +355,7 @@ async fn already_connected(adapter: &Adapter, wanted: &impl Fn(&PeripheralProper
 async fn find_sensor(
     adapter: &Adapter,
     scans: &Scans,
+    what: &str,
     wanted: impl Fn(&PeripheralProperties) -> bool,
 ) -> Result<Option<Peripheral>> {
     if let Some(peripheral) = already_connected(adapter, &wanted).await {
@@ -355,6 +378,11 @@ async fn find_sensor(
     .ok()
     .flatten();
     scans.stop(adapter).await;
+    if found.is_none() {
+        // Debug, as it repeats every 30 s while the bike is still. With
+        // RUST_LOG=desk_bike=debug it shows whether the search still runs.
+        debug!("{what} did not show up in {} s; searching again", SCAN_TIMEOUT.as_secs());
+    }
     Ok(found)
 }
 
@@ -506,5 +534,56 @@ mod tests {
     #[test]
     fn other_devices_are_not_usable() {
         assert!(!usable(&props("HW9 16906", Some(-60)), true, cadence));
+    }
+
+    #[derive(Default)]
+    struct FakeScanner {
+        calls: Mutex<Vec<&'static str>>,
+    }
+
+    impl FakeScanner {
+        fn calls(&self) -> Vec<&'static str> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl Scanner for FakeScanner {
+        async fn start(&self) -> Result<()> {
+            self.calls.lock().unwrap().push("start");
+            Ok(())
+        }
+
+        async fn stop(&self) {
+            self.calls.lock().unwrap().push("stop");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_first_search_starts_the_scan() {
+        let (scans, scanner) = (Scans::default(), FakeScanner::default());
+        scans.start(&scanner).await.unwrap();
+        assert_eq!(scanner.calls(), ["start"]);
+    }
+
+    #[tokio::test]
+    async fn a_search_that_overlaps_another_restarts_the_scan() {
+        // The sensor and the armband search in turns that overlap, so the
+        // count never drops to 0; without a restart a scan that BlueZ ended
+        // was never started again (2026-12-18).
+        let (scans, scanner) = (Scans::default(), FakeScanner::default());
+        scans.start(&scanner).await.unwrap();
+        scans.start(&scanner).await.unwrap();
+        assert_eq!(scanner.calls(), ["start", "stop", "start"]);
+    }
+
+    #[tokio::test]
+    async fn the_scan_stops_only_when_the_last_search_ends() {
+        let (scans, scanner) = (Scans::default(), FakeScanner::default());
+        scans.start(&scanner).await.unwrap();
+        scans.start(&scanner).await.unwrap();
+        scans.stop(&scanner).await;
+        assert_eq!(scanner.calls(), ["start", "stop", "start"]);
+        scans.stop(&scanner).await;
+        assert_eq!(scanner.calls(), ["start", "stop", "start", "stop"]);
     }
 }
