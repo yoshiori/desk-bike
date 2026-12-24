@@ -45,7 +45,7 @@ const LINK_CHECK: Duration = Duration::from_secs(5);
 const RETRY_DELAY: Duration = Duration::from_secs(5);
 /// Disconnecting on shutdown must not hold up systemd's stop.
 const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(3);
-/// Each attempt waits bluez-async's fixed 5 s, so up to 20 s in total.
+/// Reading the services again on the same connection is cheaper than reconnecting.
 const SERVICE_DISCOVERY_ATTEMPTS: u32 = 4;
 
 pub struct Paths {
@@ -386,9 +386,10 @@ async fn find_sensor(
     Ok(found)
 }
 
-/// bluez-async gives up on service discovery after 5 s, while BlueZ keeps
-/// resolving; over a weak link that is often not enough. Waiting again on the
-/// same connection is much faster than disconnecting, rescanning and
+/// `connect` already waited for BlueZ to resolve the services: bluez-async
+/// waits up to 30 s, cut short by CONNECT_TIMEOUT, after which btleplug drops the
+/// half-made link. If reading them still fails while the link is up, trying
+/// again on the same connection is much faster than disconnecting, rescanning and
 /// reconnecting (the bar showed nothing for most of a minute on 2026-11-17).
 async fn discover_services(sensor: &Peripheral) -> Result<()> {
     let mut attempt = 1;
