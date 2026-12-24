@@ -25,3 +25,5 @@ uuid = "1"
 
 [dev-dependencies]
 tempfile = "3"
+# Tests build PeripheralIds, which btleplug only lets you deserialize.
+btleplug = { version = "0.13", features = ["serde"] }
