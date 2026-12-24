@@ -16,7 +16,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use btleplug::api::bleuuid::uuid_from_u16;
 use btleplug::api::{Central, CentralEvent, Manager as _, Peripheral as _, PeripheralProperties, ScanFilter};
-use btleplug::platform::{Adapter, Manager, Peripheral};
+use btleplug::platform::{Adapter, Manager, Peripheral, PeripheralId};
 use chrono::{Local, NaiveDate};
 use futures::StreamExt;
 use log::{debug, info, warn};
@@ -350,6 +350,18 @@ async fn already_connected(adapter: &Adapter, wanted: &impl Fn(&PeripheralProper
     None
 }
 
+/// The device an event shows advertising. BlueZ announces a device once and
+/// keeps it, so when a known sensor wakes up again, btleplug 0.12+ reports only
+/// its RSSI changing (RssiUpdate); 0.11 sent DeviceUpdated for that.
+fn advertising_device(event: CentralEvent) -> Option<PeripheralId> {
+    match event {
+        CentralEvent::DeviceDiscovered(id) | CentralEvent::DeviceUpdated(id) | CentralEvent::RssiUpdate { id, .. } => {
+            Some(id)
+        }
+        _ => None,
+    }
+}
+
 /// The first advertising device that `wanted` accepts, or None when nothing
 /// showed up in time.
 async fn find_sensor(
@@ -365,7 +377,7 @@ async fn find_sensor(
     scans.start(adapter).await?;
     let found = timeout(SCAN_TIMEOUT, async {
         while let Some(event) = events.next().await {
-            let (CentralEvent::DeviceDiscovered(id) | CentralEvent::DeviceUpdated(id)) = event else { continue };
+            let Some(id) = advertising_device(event) else { continue };
             let Ok(peripheral) = adapter.peripheral(&id).await else { continue };
             let Ok(Some(props)) = peripheral.properties().await else { continue };
             if usable(&props, false, &wanted) {
@@ -506,6 +518,33 @@ async fn follow(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn peripheral_id(address: &str) -> PeripheralId {
+        let path = format!("/org/bluez/hci0/dev_{}", address.replace(':', "_"));
+        serde_json::from_value(serde_json::json!({ "object_path": path })).unwrap()
+    }
+
+    #[test]
+    fn an_rssi_update_means_the_device_is_advertising() {
+        // btleplug 0.12+ reports a known device that starts advertising again
+        // only through RssiUpdate; 0.11 sent DeviceUpdated.
+        let id = peripheral_id("E9:1E:74:45:7D:DD");
+        let event = CentralEvent::RssiUpdate { id: id.clone(), rssi: -67 };
+        assert_eq!(advertising_device(event), Some(id));
+    }
+
+    #[test]
+    fn discovered_and_updated_devices_are_advertising() {
+        let id = peripheral_id("E9:1E:74:45:7D:DD");
+        assert_eq!(advertising_device(CentralEvent::DeviceDiscovered(id.clone())), Some(id.clone()));
+        assert_eq!(advertising_device(CentralEvent::DeviceUpdated(id.clone())), Some(id));
+    }
+
+    #[test]
+    fn other_events_are_not_advertising() {
+        let id = peripheral_id("E9:1E:74:45:7D:DD");
+        assert_eq!(advertising_device(CentralEvent::DeviceDisconnected(id)), None);
+    }
 
     fn props(name: &str, rssi: Option<i16>) -> PeripheralProperties {
         PeripheralProperties { local_name: Some(name.into()), rssi, ..Default::default() }
